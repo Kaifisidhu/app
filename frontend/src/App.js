@@ -6,6 +6,7 @@ import ParamsPanel from "@/components/ParamsPanel";
 import OraclePanel from "@/components/OraclePanel";
 import JobTable from "@/components/JobTable";
 import ProofPanel from "@/components/ProofPanel";
+import SimilarMasksPanel from "@/components/SimilarMasksPanel";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
@@ -270,6 +271,32 @@ export default function App() {
               {sysInfo ? `${sysInfo.active_jobs}/${sysInfo.max_concurrency}` : "—"}
             </span>
           </span>
+          <span data-testid="qdrant-indicator">
+            QDRANT{" "}
+            <span
+              style={{
+                color:
+                  sysInfo?.qdrant?.status === "ok"
+                    ? "var(--ax-green)"
+                    : sysInfo?.qdrant?.status === "unconfigured"
+                    ? "var(--ax-text-mute)"
+                    : "var(--ax-red)",
+              }}
+            >
+              {sysInfo?.qdrant?.status?.toUpperCase() || "—"}
+            </span>{" "}
+            <span style={{ color: "var(--ax-cyan)" }}>
+              {sysInfo?.qdrant?.point_count ?? 0}v
+            </span>
+          </span>
+          <a
+            href={`${API}/investor/packet`}
+            className="ax-tool cyan"
+            style={{ height: 22, padding: "0 10px", textDecoration: "none" }}
+            data-testid="investor-packet-btn"
+          >
+            ↓ INVESTOR PACKET
+          </a>
         </div>
       </div>
 
@@ -382,6 +409,26 @@ export default function App() {
           </div>
 
           <OraclePanel oracle={oracle} onUpdate={updateOracle} onReset={resetOracle} />
+
+          <SimilarMasksPanel
+            targetLayout={target}
+            onWarmStart={(m) => {
+              log({
+                k: ts(),
+                t: "status",
+                msg: `Warm-start hint: ${m.job_id} sim=${(m.score * 100).toFixed(1)}% · L2=${m.l2_yield_loss}. Loading its target as new base…`,
+              });
+              if (m.job_id) {
+                axios.get(`${API}/jobs/${m.job_id}`).then((r) => {
+                  if (r.data.target_layout) {
+                    const tl = r.data.target_layout;
+                    setParams((p) => ({ ...p, rows: tl.length, cols: tl[0].length }));
+                    setTimeout(() => setTarget(tl), 0);
+                  }
+                });
+              }
+            }}
+          />
         </div>
 
         {/* CENTER — DUAL CANVAS */}

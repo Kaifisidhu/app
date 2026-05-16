@@ -34,6 +34,7 @@ from axon_benchmark import AxonBenchmarkEngine
 from axon_kronos import AxonKronosGameTheory
 from axon_math import AxonLitCore
 from axon_oracle import AxonInformationOracle
+from axon_qdrant import AxonQdrant
 
 # ---------------------------------------------------------------------------
 # Setup
@@ -58,6 +59,7 @@ api = APIRouter(prefix="/api")
 TELEMETRY_QUEUES: Dict[str, "asyncio.Queue[dict]"] = {}
 GPU_SEMAPHORE = asyncio.Semaphore(2)
 ORACLE = AxonInformationOracle()
+QDRANT = AxonQdrant()
 
 
 # ---------------------------------------------------------------------------
@@ -150,6 +152,15 @@ async def run_optimization(job_id: str, request: OptimizationRequest):
                 "completed_at": datetime.now(timezone.utc).isoformat(),
             }
             await db.jobs.update_one({"id": job_id}, {"$set": doc_update})
+
+            # Best-effort Qdrant upsert (degrades gracefully if cluster offline)
+            try:
+                full = await db.jobs.find_one({"id": job_id}, {"_id": 0})
+                if full:
+                    await QDRANT.upsert_job(full)
+            except Exception as qexc:  # pragma: no cover
+                logger.warning("Qdrant upsert error for %s: %s", job_id, qexc)
+
             await push_telemetry(
                 job_id,
                 {
@@ -182,6 +193,7 @@ async def root():
 
 @api.get("/system/info")
 async def system_info():
+    qh = await QDRANT.health()
     return {
         "torch_version": torch.__version__,
         "cuda_available": torch.cuda.is_available(),
@@ -189,6 +201,11 @@ async def system_info():
         "active_jobs": GPU_SEMAPHORE._value,  # remaining slots
         "max_concurrency": 2,
         "active_websockets": len(TELEMETRY_QUEUES),
+        "qdrant": {
+            "status": qh.get("status"),
+            "collection": qh.get("collection"),
+            "point_count": qh.get("point_count", 0),
+        },
     }
 
 
@@ -305,6 +322,11 @@ async def delete_job(job_id: str):
 
     res = await db.jobs.delete_one({"id": job_id})
     TELEMETRY_QUEUES.pop(job_id, None)
+    # Best-effort vector removal
+    try:
+        await QDRANT.delete(job_id)
+    except Exception:
+        pass
     if res.deleted_count == 0:
         raise HTTPException(404, "Job not found")
     return {"deleted": job_id}
@@ -443,6 +465,145 @@ async def whitepaper():
 
 
 # ---------------------------------------------------------------------------
+# Qdrant — Mask Similarity Recall
+# ---------------------------------------------------------------------------
+class SimilaritySearchRequest(BaseModel):
+    target_layout: List[List[float]]
+    top_k: int = Field(default=5, ge=1, le=25)
+
+
+@api.get("/qdrant/health")
+async def qdrant_health():
+    return await QDRANT.health()
+
+
+@api.post("/qdrant/search")
+async def qdrant_search(req: SimilaritySearchRequest):
+    if not req.target_layout or not req.target_layout[0]:
+        raise HTTPException(400, "target_layout must be a non-empty 2D matrix")
+    matches = await QDRANT.search(req.target_layout, top_k=req.top_k)
+    return {"matches": matches, "count": len(matches)}
+
+
+@api.post("/qdrant/reindex")
+async def qdrant_reindex():
+    """Backfill Qdrant with every completed job currently in MongoDB."""
+    if not QDRANT.configured:
+        raise HTTPException(503, "Qdrant not configured")
+    cursor = db.jobs.find({"status": "COMPLETED"}, {"_id": 0})
+    n_ok = 0
+    n_fail = 0
+    async for doc in cursor:
+        pid = await QDRANT.upsert_job(doc)
+        if pid:
+            n_ok += 1
+        else:
+            n_fail += 1
+    return {"indexed": n_ok, "failed": n_fail}
+
+
+# ---------------------------------------------------------------------------
+# Investor Packet — single-click zip leave-behind for VC / NVIDIA reviewers
+# ---------------------------------------------------------------------------
+@api.get("/investor/packet")
+async def investor_packet():
+    """Return a zip with whitepaper + latest CSV proof + latest job snapshot."""
+    import io
+    import json as _json
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        # Whitepaper
+        wp_path = ROOT_DIR.parent / "AXON-LIT" / "WHITEPAPER.md"
+        if wp_path.exists():
+            z.writestr("WHITEPAPER.md", wp_path.read_text(encoding="utf-8"))
+        # README
+        rd_path = ROOT_DIR.parent / "AXON-LIT" / "README.md"
+        if rd_path.exists():
+            z.writestr("README.md", rd_path.read_text(encoding="utf-8"))
+        # Bench CLI
+        bench_path = ROOT_DIR.parent / "AXON-LIT" / "prove_axon.py"
+        if bench_path.exists():
+            z.writestr("prove_axon.py", bench_path.read_text(encoding="utf-8"))
+        # Latest pareto CSV (from MongoDB if any, else fall back to file)
+        latest_bm = await db.benchmarks.find_one(
+            {}, {"_id": 0}, sort=[("created_at", -1)]
+        )
+        if latest_bm and latest_bm.get("rows"):
+            headers = list(latest_bm["rows"][0].keys())
+            lines = [",".join(headers)]
+            for r in latest_bm["rows"]:
+                lines.append(",".join(str(r[h]) for h in headers))
+            z.writestr("axon_pareto_proof.csv", "\n".join(lines) + "\n")
+            z.writestr(
+                "axon_pareto_proof.meta.json",
+                _json.dumps(
+                    {
+                        "id": latest_bm["id"],
+                        "device": latest_bm.get("device"),
+                        "compute_time_sec": latest_bm.get("compute_time_sec"),
+                        "time_steps": latest_bm.get("time_steps"),
+                        "target_size": latest_bm.get("target_size"),
+                        "created_at": latest_bm.get("created_at"),
+                    },
+                    indent=2,
+                ),
+            )
+        else:
+            fallback = ROOT_DIR.parent / "AXON-LIT" / "axon_pareto_proof.csv"
+            if fallback.exists():
+                z.writestr("axon_pareto_proof.csv", fallback.read_text())
+        # Latest completed job snapshot
+        latest_job = await db.jobs.find_one(
+            {"status": "COMPLETED"}, {"_id": 0}, sort=[("completed_at", -1)]
+        )
+        if latest_job:
+            z.writestr(
+                "latest_job_snapshot.json",
+                _json.dumps(
+                    {
+                        "id": latest_job["id"],
+                        "name": latest_job.get("name"),
+                        "params": latest_job.get("params"),
+                        "compute_time_sec": latest_job.get("compute_time_sec"),
+                        "l2_yield_loss": latest_job.get("l2_yield_loss"),
+                        "manhattan_penalty": latest_job.get("manhattan_penalty"),
+                        "target_layout": latest_job.get("target_layout"),
+                        "optimized_mask": latest_job.get("optimized_mask"),
+                        "printed_wafer": latest_job.get("printed_wafer"),
+                        "completed_at": latest_job.get("completed_at"),
+                    },
+                    indent=2,
+                ),
+            )
+        # Manifest
+        z.writestr(
+            "MANIFEST.txt",
+            (
+                "AXON-LIT — Investor / NVIDIA Inception Packet\n"
+                "============================================\n\n"
+                "Contents:\n"
+                "  WHITEPAPER.md             — Formal mathematical proofs\n"
+                "  README.md                 — Architecture overview\n"
+                "  prove_axon.py             — Headless benchmark CLI\n"
+                "  axon_pareto_proof.csv     — Empirical Pareto-frontier data\n"
+                "  axon_pareto_proof.meta.json — Run metadata\n"
+                "  latest_job_snapshot.json  — Last optimized mask (target / mask / wafer)\n\n"
+                f"Generated: {datetime.now(timezone.utc).isoformat()}\n"
+            ),
+        )
+
+    buf.seek(0)
+    fname = f"AXON-LIT_pitch_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.zip"
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+# ---------------------------------------------------------------------------
 # WebSocket telemetry
 # ---------------------------------------------------------------------------
 @app.websocket("/api/jobs/{job_id}/ws")
@@ -492,4 +653,11 @@ app.add_middleware(
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
+    await QDRANT.close()
     mongo_client.close()
+
+
+@app.on_event("startup")
+async def startup_qdrant():
+    if QDRANT.configured:
+        await QDRANT.connect()

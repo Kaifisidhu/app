@@ -316,3 +316,183 @@ def test_purge_all_jobs(s):
     assert "deleted" in r.json()
     r2 = s.get(f"{API}/jobs")
     assert r2.json()["jobs"] == []
+
+
+# =====================================================================
+# Iteration 3 — Qdrant Cloud (Mask Similarity Recall) + Investor Packet
+# =====================================================================
+import io
+import zipfile
+
+
+def _make_layout(rows=8, cols=12, block=((2, 6), (3, 9))):
+    layout = [[0.0] * cols for _ in range(rows)]
+    (r0, r1), (c0, c1) = block
+    for r_ in range(r0, r1):
+        for c_ in range(c0, c1):
+            layout[r_][c_] = 1.0
+    return layout
+
+
+# ---------- Qdrant health ----------
+def test_qdrant_health(s):
+    r = s.get(f"{API}/qdrant/health")
+    assert r.status_code == 200
+    d = r.json()
+    assert d["status"] == "ok", f"unexpected status: {d}"
+    assert d["collection"] == "axon_masks"
+    assert isinstance(d["point_count"], int)
+    assert d["point_count"] >= 0
+
+
+def test_system_info_qdrant_block(s):
+    r = s.get(f"{API}/system/info")
+    assert r.status_code == 200
+    d = r.json()
+    assert "qdrant" in d
+    q = d["qdrant"]
+    assert q["status"] == "ok"
+    assert q["collection"] == "axon_masks"
+    assert isinstance(q["point_count"], int)
+
+
+# ---------- Auto-upsert lifecycle (submit -> upsert -> search -> delete) ----------
+@pytest.fixture(scope="module")
+def qdrant_job(s):
+    """Submit a fresh job, wait for completion, then yield (job_id, layout)."""
+    layout = _make_layout()
+    pre = s.get(f"{API}/qdrant/health").json()["point_count"]
+
+    r = s.post(
+        f"{API}/jobs/submit",
+        json={"target_layout": layout, "time_steps": 30, "name": "TEST_qdrant_job"},
+    )
+    assert r.status_code == 200, r.text
+    jid = r.json()["job_id"]
+
+    deadline = time.time() + 90
+    status = None
+    while time.time() < deadline:
+        rj = s.get(f"{API}/jobs/{jid}").json()
+        status = rj.get("status")
+        if status in ("COMPLETED", "FAILED"):
+            break
+        time.sleep(1)
+    assert status == "COMPLETED", f"final status={status}"
+
+    # Allow upsert to settle
+    time.sleep(1.5)
+    post = s.get(f"{API}/qdrant/health").json()["point_count"]
+    assert post >= pre + 1, f"point_count did not increase: pre={pre} post={post}"
+    return jid, layout, pre, post
+
+
+def test_qdrant_auto_upsert_after_job(s, qdrant_job):
+    jid, layout, pre, post = qdrant_job
+    assert post >= pre + 1
+
+
+def test_qdrant_search_exact_match(s, qdrant_job):
+    jid, layout, _, _ = qdrant_job
+    r = s.post(f"{API}/qdrant/search", json={"target_layout": layout, "top_k": 5})
+    assert r.status_code == 200
+    data = r.json()
+    assert isinstance(data["matches"], list)
+    assert len(data["matches"]) >= 1
+    top = data["matches"][0]
+    assert top["job_id"] == jid
+    assert top["score"] >= 0.99, f"score too low: {top['score']}"
+    # required payload fields
+    for k in ("job_id", "l2_yield_loss", "manhattan_penalty", "compute_time_sec", "grid", "created_at"):
+        assert k in top, f"missing payload key {k}"
+    assert isinstance(top["grid"], list) and len(top["grid"]) == 2
+
+
+def test_qdrant_search_different_layout_lower_score(s, qdrant_job):
+    jid, layout, _, _ = qdrant_job
+    rows, cols = len(layout), len(layout[0])
+    inverted = [[1.0 - v for v in row] for row in layout]
+    r = s.post(f"{API}/qdrant/search", json={"target_layout": inverted, "top_k": 5})
+    assert r.status_code == 200
+    matches = r.json()["matches"]
+    assert len(matches) >= 1
+    # The score must be strictly below the near-perfect score from the exact match
+    assert matches[0]["score"] < 0.95
+
+
+def test_qdrant_search_empty_400(s):
+    r = s.post(f"{API}/qdrant/search", json={"target_layout": []})
+    assert r.status_code == 400
+
+
+def test_qdrant_search_invalid_inner_400(s):
+    r = s.post(f"{API}/qdrant/search", json={"target_layout": [[]]})
+    assert r.status_code == 400
+
+
+def test_qdrant_reindex(s, qdrant_job):
+    r = s.post(f"{API}/qdrant/reindex")
+    assert r.status_code == 200
+    d = r.json()
+    assert "indexed" in d and "failed" in d
+    assert isinstance(d["indexed"], int) and isinstance(d["failed"], int)
+    assert d["indexed"] >= 1
+
+
+def test_qdrant_delete_removes_vector(s):
+    """Submit a NEW job, confirm it's in Qdrant, delete it, confirm point_count drops."""
+    layout = _make_layout(rows=6, cols=8, block=((1, 5), (2, 6)))
+    r = s.post(
+        f"{API}/jobs/submit",
+        json={"target_layout": layout, "time_steps": 20, "name": "TEST_qdrant_delete"},
+    )
+    assert r.status_code == 200
+    jid = r.json()["job_id"]
+
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        st = s.get(f"{API}/jobs/{jid}").json().get("status")
+        if st == "COMPLETED":
+            break
+        time.sleep(1)
+    time.sleep(1.5)
+
+    before = s.get(f"{API}/qdrant/health").json()["point_count"]
+    rd = s.delete(f"{API}/jobs/{jid}")
+    assert rd.status_code == 200
+    time.sleep(1.5)
+    after = s.get(f"{API}/qdrant/health").json()["point_count"]
+    assert after <= before - 1, f"point_count did not drop: before={before} after={after}"
+
+
+# ---------- Investor Packet ----------
+def test_investor_packet_zip(s, qdrant_job):
+    r = s.get(f"{API}/investor/packet")
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "application/zip"
+    cd = r.headers.get("content-disposition", "")
+    assert "attachment" in cd and ".zip" in cd
+
+    z = zipfile.ZipFile(io.BytesIO(r.content))
+    names = set(z.namelist())
+    expected = {
+        "WHITEPAPER.md",
+        "README.md",
+        "prove_axon.py",
+        "axon_pareto_proof.csv",
+        "axon_pareto_proof.meta.json",
+        "latest_job_snapshot.json",
+        "MANIFEST.txt",
+    }
+    missing = expected - names
+    assert not missing, f"missing files: {missing}"
+    # Sanity: manifest and snapshot are non-empty
+    assert len(z.read("MANIFEST.txt")) > 50
+    snap = z.read("latest_job_snapshot.json")
+    assert b"target_layout" in snap and b"optimized_mask" in snap
+
+
+# ---------- Final cleanup so the suite stays idempotent ----------
+def test_final_purge(s):
+    r = s.delete(f"{API}/jobs")
+    assert r.status_code == 200

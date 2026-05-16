@@ -1,0 +1,41 @@
+{
+  "summary": "Iteration 3 — Qdrant Cloud (Mask Similarity Recall) + Investor Packet. Backend: 38/38 pytest cases pass including 11 new tests covering /api/qdrant/health (status=ok, collection=axon_masks, point_count int), /api/system/info.qdrant block, auto-upsert on job COMPLETED (point_count increments), /api/qdrant/search exact-match (score=1.0, all payload fields present), /api/qdrant/search with inverted layout returns lower score, 400 on empty/invalid input, /api/qdrant/reindex returns {indexed,failed}, DELETE /api/jobs/{id} also removes the vector (point_count decreases), and /api/investor/packet returns application/zip with all 7 expected files. Full regression of iterations 1-2 still green (WS aborted-signal, oracle, presets, benchmark, whitepaper). Frontend: qdrant-indicator shows 'QDRANT OK <n>v', investor-packet-btn href points to /api/investor/packet (zip download verified via request, 200 application/zip Content-Disposition=attachment), similar-masks-panel mounts under OraclePanel, qdrant-search-btn populates 4-5 match-{i} entries with sim%/L2/ϕ/grid/timestamp, each match has a warmstart-{i} button. TWO BUGS FOUND: (1) DELETE /api/jobs (bulk purge) does NOT remove vectors from Qdrant — orphan vectors persist (verified: deleted 2 Mongo jobs, Qdrant point_count stayed at 8). (2) Warm-start handler in App.js performs axios.get(/api/jobs/{id}) without a .catch — when the underlying job has been deleted (orphan vector from bug #1, or any 404), React shows an Uncaught runtime errors overlay 'Request failed with status code 404'.",
+  "backend_issues": {
+    "critical": [
+      {"endpoint": "DELETE /api/jobs", "issue": "Bulk purge does not call QDRANT.delete() per job — leaves orphan vectors in Qdrant Cloud. Affects acceptance bullet 'when Qdrant returns no matches (after PURGE), the panel shows the no-results hint'. Single-job DELETE /api/jobs/{id} correctly removes the vector.", "priority": "HIGH"}
+    ],
+    "minor": []
+  },
+  "frontend_issues": {
+    "ui_bugs": [
+      {"component": "App.js SimilarMasksPanel onWarmStart", "issue": "axios.get(`${API}/jobs/${m.job_id}`).then(...) has no .catch — when target job is missing from MongoDB (orphan Qdrant vector), the 404 bubbles up as an Uncaught runtime errors overlay (full-screen red modal during dev). Add .catch(() => log({error}))", "selector": "[data-testid='warmstart-0']", "priority": "HIGH"}
+    ],
+    "integration_issues": [
+      {"flow": "Warm-start after warm purge", "issue": "Because bulk DELETE leaves Qdrant vectors orphaned, every warmstart click on a recall-result whose backing job was bulk-purged 404s and crashes the UI overlay.", "affected_selectors": ["[data-testid='warmstart-0']", "[data-testid='warmstart-1']", "[data-testid='warmstart-2']", "[data-testid='warmstart-3']", "[data-testid='warmstart-4']"]}
+    ],
+    "design_issues": []
+  },
+  "test_report_links": ["/app/backend/tests/test_axon_lit.py", "/app/test_reports/pytest/pytest_results.xml"],
+  "action_items": [
+    "Make DELETE /api/jobs (bulk) also call QDRANT.delete() for every deleted job_id (iterate ids before delete_many), OR drop+recreate the collection so the no-results state can be exercised.",
+    "Wrap the axios call in App.js SimilarMasksPanel onWarmStart with .catch — show a soft toast/log entry instead of an Uncaught runtime overlay when the underlying job is gone (404).",
+    "Optional: filter Qdrant search results in /api/qdrant/search to exclude vectors whose job_id no longer exists in MongoDB (server-side reconciliation) to prevent ghost matches."
+  ],
+  "critical_code_review_comments": [
+    "axon_qdrant.AxonQdrant.search uses query_points (current API) — good; consider exposing score_threshold to filter near-zero cosine matches so the UI doesn't show 'sim 0.0%' rows for unrelated layouts.",
+    "server.delete_job correctly best-efforts QDRANT.delete; server.clear_jobs (DELETE /api/jobs) skips this — inconsistent behaviour.",
+    "/api/qdrant/reindex performs a synchronous loop over potentially many jobs without batching — for >10k completed jobs this would time out the HTTP request. Consider returning 202 + background task or batching upserts via models.PointStruct lists of N=100.",
+    "SimilarMasksPanel: m.score is rendered as (score*100).toFixed(1) — cosine can be ~0 or negative for orthogonal vectors; the UI shows 'sim 0.0%' which is uninformative. Consider clamping/labeling 'NO MATCH' under a threshold (e.g., score < 0.2) and reusing health.point_count to gate the button copy.",
+    "investor_packet builds the zip in-memory on every request and re-reads disk files; fine at <500KB but consider lru_cache for WHITEPAPER.md/README.md/prove_axon.py file contents.",
+    "AxonQdrant.connect uses timeout=10s — if the cluster has cold-start lag, the first /api/system/info after server boot can stall the request; consider warming on startup (already done in @app.on_event('startup')) but log latency.",
+    "Embedding is centred+L2-normalised — two layouts with the same mean colour will hash to nearly the same direction; consider keeping uncentered raw vector OR storing both views (cosine + dot)."
+  ],
+  "updated_files": ["/app/backend/tests/test_axon_lit.py", "/app/test_reports/pytest/pytest_results.xml", "/app/test_reports/iteration_3.json"],
+  "success_rate": {"backend": "100% (38/38)", "frontend": "80% — 4 of 5 acceptance bullets fully green; warm-start crashes when target job is missing (bug)"},
+  "test_credentials": "N/A — no auth in this app",
+  "seed_data_creation": "Test fixtures create transient TEST_qdrant_job, TEST_qdrant_delete, TEST_warm68, TEST_ws_job, TEST_purge jobs and benchmark proof_*; test_final_purge cleans Mongo but leaves orphan Qdrant vectors due to bug #1. Current Qdrant point_count after run: 8.",
+  "retest_needed": true,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "After main agent fixes (a) clear_jobs -> per-id QDRANT.delete (or collection drop+recreate) and (b) .catch on the warmstart axios, re-verify: (1) curl DELETE /api/jobs then GET /api/qdrant/health -> point_count==0, (2) click qdrant-search-btn after purge -> no match-{i} elements, only the 'Click recall after submitting at least one job…' hint, (3) submit a small 6x8 job via API, reload, click qdrant-search-btn, find the 6×8 match-{i}, click its warmstart-{i}, verify param-rows->6 and param-cols->8 with NO 'Uncaught runtime errors' overlay. New testids verified working: qdrant-indicator, investor-packet-btn, similar-masks-panel, qdrant-search-btn, match-0..4, warmstart-0..4, qdrant-degraded (only shows when status!=ok).",
+  "rca of the issue": "Bug #1 RCA: server.clear_jobs() does `await db.jobs.delete_many({})` but never iterates IDs to call `QDRANT.delete(jid)`. Fix: cursor over `{}` projecting only `id` BEFORE delete_many, then `for jid in ids: await QDRANT.delete(jid)`; OR simply `await QDRANT.client.delete_collection(QDRANT.collection); await QDRANT._ensure_collection()`. Bug #2 RCA: App.js line 422 — `axios.get(...).then(...)` Promise rejection on 404 has no handler, so React's error boundary catches it and renders the dev overlay. Fix: append `.catch((e) => log({k: ts(), t: 'error', msg: `Warm-start failed: ${e.message}`}))`. Reproduction: with at least one Qdrant vector whose Mongo job_id has been bulk-deleted, click qdrant-search-btn then warmstart-{i} for that match — overlay appears."
+}

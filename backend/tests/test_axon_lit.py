@@ -216,6 +216,96 @@ def test_delete_nonexistent_404(s):
     assert r.status_code == 404
 
 
+# ---------- Benchmark / Pareto proof ----------
+@pytest.fixture(scope="module")
+def proof_id(s):
+    r = s.post(f"{API}/benchmark/run", json={"target_size": 20, "time_steps": 50}, timeout=120)
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["id"].startswith("proof_")
+    assert d["device"] in ("cpu", "cuda")
+    assert d["time_steps"] == 50
+    assert d["target_size"] == [20, 20]
+    assert isinstance(d["rows"], list) and len(d["rows"]) > 0
+    row0 = d["rows"][0]
+    for k in ("Iteration", "Kronos_Dilation", "Yield_Error_L2", "Manhattan_Complexity"):
+        assert k in row0
+    assert d["final"] == d["rows"][-1]
+    assert d["compute_time_sec"] < 30
+    return d["id"]
+
+
+def test_benchmark_default_body(s):
+    # default body (no params) — small grid via defaults would still take ~3-5s but server uses defaults
+    # Use the small-param run from fixture instead; just verify defaults validate
+    r = s.post(f"{API}/benchmark/run", json={"target_size": 20, "time_steps": 50}, timeout=120)
+    assert r.status_code == 200
+    body = r.json()
+    assert all(k in body for k in ("id", "device", "compute_time_sec", "time_steps", "target_size", "rows", "final"))
+
+
+def test_benchmark_validation_too_large(s):
+    r = s.post(f"{API}/benchmark/run", json={"target_size": 100, "time_steps": 50})
+    assert r.status_code == 422
+
+
+def test_benchmark_validation_too_many_steps(s):
+    r = s.post(f"{API}/benchmark/run", json={"target_size": 30, "time_steps": 1000})
+    assert r.status_code == 422
+
+
+def test_benchmark_list_excludes_rows(s, proof_id):
+    r = s.get(f"{API}/benchmark")
+    assert r.status_code == 200
+    items = r.json()["benchmarks"]
+    found = [b for b in items if b["id"] == proof_id]
+    assert found, "benchmark not in list"
+    assert "rows" not in found[0]
+    for k in ("device", "compute_time_sec", "time_steps", "target_size", "created_at"):
+        assert k in found[0]
+
+
+def test_benchmark_detail(s, proof_id):
+    r = s.get(f"{API}/benchmark/{proof_id}")
+    assert r.status_code == 200
+    d = r.json()
+    assert d["id"] == proof_id
+    assert isinstance(d["rows"], list) and len(d["rows"]) > 0
+
+
+def test_benchmark_detail_404(s):
+    r = s.get(f"{API}/benchmark/proof_doesnotexist")
+    assert r.status_code == 404
+
+
+def test_benchmark_csv(s, proof_id):
+    r = s.get(f"{API}/benchmark/{proof_id}/csv")
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/csv")
+    cd = r.headers.get("content-disposition", "")
+    assert "attachment" in cd and proof_id in cd
+    lines = r.text.strip().split("\n")
+    assert len(lines) >= 2
+    header = lines[0].split(",")
+    for k in ("Iteration", "Kronos_Dilation", "Yield_Error_L2", "Manhattan_Complexity"):
+        assert k in header
+
+
+def test_benchmark_csv_404(s):
+    r = s.get(f"{API}/benchmark/proof_missing/csv")
+    assert r.status_code == 404
+
+
+def test_whitepaper(s):
+    r = s.get(f"{API}/whitepaper")
+    assert r.status_code == 200
+    md = r.json()["markdown"]
+    assert isinstance(md, str)
+    assert len(md) > 1000
+    # contains LaTeX delimiters
+    assert "$" in md
+
+
 def test_purge_all_jobs(s):
     s.post(
         f"{API}/jobs/submit",

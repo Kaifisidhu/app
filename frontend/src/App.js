@@ -5,6 +5,7 @@ import GridCanvas from "@/components/GridCanvas";
 import ParamsPanel from "@/components/ParamsPanel";
 import OraclePanel from "@/components/OraclePanel";
 import JobTable from "@/components/JobTable";
+import ProofPanel from "@/components/ProofPanel";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
@@ -40,6 +41,7 @@ export default function App() {
   const [stream, setStream] = useState([]);
   const [oracle, setOracle] = useState(null);
   const [sysInfo, setSysInfo] = useState(null);
+  const [workspace, setWorkspace] = useState("workbench"); // workbench | proof
   const wsRef = useRef(null);
   const streamRef = useRef(null);
 
@@ -232,6 +234,21 @@ export default function App() {
           </span>
         </div>
         <div className="ax-divider" />
+        <div
+          className={`ax-tab ${workspace === "workbench" ? "active" : ""}`}
+          onClick={() => setWorkspace("workbench")}
+          data-testid="tab-workbench"
+        >
+          ▣ WORKBENCH
+        </div>
+        <div
+          className={`ax-tab ${workspace === "proof" ? "active" : ""}`}
+          onClick={() => setWorkspace("proof")}
+          data-testid="tab-proof"
+        >
+          ∑ PROOF
+        </div>
+        <div className="ax-divider" />
         <div className="ax-menu-item">File</div>
         <div className="ax-menu-item">Edit</div>
         <div className="ax-menu-item">Compute</div>
@@ -257,6 +274,7 @@ export default function App() {
       </div>
 
       {/* TOOLBAR */}
+      {workspace === "workbench" && (
       <div className="flex items-center gap-2 px-3 py-2" style={{ borderBottom: "1px solid var(--ax-border)", background: "#0c1218" }}>
         <button
           className={`ax-tool ${tool === "draw" ? "active" : ""}`}
@@ -313,8 +331,12 @@ export default function App() {
           ▶ EXECUTE NASH EQUILIBRIUM
         </button>
       </div>
+      )}
 
       {/* MAIN WORKSPACE */}
+      {workspace === "proof" ? (
+        <ProofPanel log={log} />
+      ) : (
       <div className="flex flex-1 min-h-0">
         {/* LEFT — LAYERS / TARGET */}
         <div className="flex flex-col gap-2 p-2" style={{ width: 280, borderRight: "1px solid var(--ax-border)" }}>
@@ -561,6 +583,7 @@ export default function App() {
           <ParamsPanel params={params} setParams={setParams} />
         </div>
       </div>
+      )}
 
       {/* STATUS BAR */}
       <div

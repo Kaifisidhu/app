@@ -22,6 +22,7 @@ from fastapi import (
     BackgroundTasks,
     FastAPI,
     HTTPException,
+    Response,
     WebSocket,
     WebSocketDisconnect,
 )
@@ -29,6 +30,7 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.cors import CORSMiddleware
 
+from axon_benchmark import AxonBenchmarkEngine
 from axon_kronos import AxonKronosGameTheory
 from axon_math import AxonLitCore
 from axon_oracle import AxonInformationOracle
@@ -342,6 +344,102 @@ async def oracle_reset():
     global ORACLE
     ORACLE = AxonInformationOracle()
     return ORACLE.state()
+
+
+# ---------------------------------------------------------------------------
+# Empirical Benchmark / Pareto Proof
+# ---------------------------------------------------------------------------
+class BenchmarkRequest(BaseModel):
+    target_size: int = Field(default=50, ge=20, le=80)
+    time_steps: int = Field(default=300, ge=50, le=600)
+
+
+@api.post("/benchmark/run")
+async def benchmark_run(req: BenchmarkRequest):
+    """Run the AxonBenchmarkEngine and persist the Pareto-frontier dataset."""
+    loop = asyncio.get_running_loop()
+    benchmark_id = f"proof_{uuid.uuid4().hex[:10]}"
+
+    engine = AxonBenchmarkEngine(
+        target_size=(req.target_size, req.target_size),
+        time_steps=req.time_steps,
+    )
+    result = await loop.run_in_executor(None, engine.run_proof)
+
+    doc = {
+        "id": benchmark_id,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "device": result["device"],
+        "compute_time_sec": result["compute_time_sec"],
+        "time_steps": result["time_steps"],
+        "target_size": result["target_size"],
+        "rows": result["rows"],
+    }
+    await db.benchmarks.insert_one(doc.copy())
+    logger.info(
+        "Benchmark %s completed in %.3fs (%d rows)",
+        benchmark_id,
+        result["compute_time_sec"],
+        len(result["rows"]),
+    )
+    return {
+        "id": benchmark_id,
+        "device": result["device"],
+        "compute_time_sec": result["compute_time_sec"],
+        "time_steps": result["time_steps"],
+        "target_size": result["target_size"],
+        "rows": result["rows"],
+        "final": result["rows"][-1] if result["rows"] else None,
+    }
+
+
+@api.get("/benchmark")
+async def benchmark_list(limit: int = 20):
+    cursor = (
+        db.benchmarks.find({}, {"_id": 0, "rows": 0})
+        .sort("created_at", -1)
+        .limit(limit)
+    )
+    return {"benchmarks": await cursor.to_list(length=limit)}
+
+
+@api.get("/benchmark/{benchmark_id}")
+async def benchmark_get(benchmark_id: str):
+    doc = await db.benchmarks.find_one({"id": benchmark_id}, {"_id": 0})
+    if not doc:
+        raise HTTPException(404, "Benchmark not found")
+    return doc
+
+
+@api.get("/benchmark/{benchmark_id}/csv")
+async def benchmark_csv(benchmark_id: str):
+    doc = await db.benchmarks.find_one({"id": benchmark_id}, {"_id": 0})
+    if not doc:
+        raise HTTPException(404, "Benchmark not found")
+    rows = doc.get("rows", [])
+    if not rows:
+        raise HTTPException(404, "No data")
+    headers = list(rows[0].keys())
+    lines = [",".join(headers)]
+    for r in rows:
+        lines.append(",".join(str(r[h]) for h in headers))
+    csv_text = "\n".join(lines) + "\n"
+    return Response(
+        content=csv_text,
+        media_type="text/csv",
+        headers={
+            "Content-Disposition": f'attachment; filename="axon_pareto_proof_{benchmark_id}.csv"'
+        },
+    )
+
+
+@api.get("/whitepaper")
+async def whitepaper():
+    """Serve the formal whitepaper markdown for inline KaTeX rendering."""
+    wp = ROOT_DIR.parent / "AXON-LIT" / "WHITEPAPER.md"
+    if not wp.exists():
+        raise HTTPException(404, "whitepaper not found")
+    return {"markdown": wp.read_text(encoding="utf-8")}
 
 
 # ---------------------------------------------------------------------------

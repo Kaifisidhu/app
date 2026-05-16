@@ -31,6 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.cors import CORSMiddleware
 
 from axon_benchmark import AxonBenchmarkEngine
+from axon_cognition import AxonCognition
 from axon_kronos import AxonKronosGameTheory
 from axon_math import AxonLitCore
 from axon_oracle import AxonInformationOracle
@@ -60,6 +61,7 @@ TELEMETRY_QUEUES: Dict[str, "asyncio.Queue[dict]"] = {}
 GPU_SEMAPHORE = asyncio.Semaphore(2)
 ORACLE = AxonInformationOracle()
 QDRANT = AxonQdrant()
+COGNITION = AxonCognition()
 
 
 # ---------------------------------------------------------------------------
@@ -98,6 +100,21 @@ async def push_telemetry(job_id: str, payload: dict):
         await q.put(payload)
 
 
+async def _cognition_retrain_async():
+    """Background helper: pull all completed jobs and retrain the cognition model."""
+    try:
+        cursor = db.jobs.find(
+            {"status": "COMPLETED"},
+            {"_id": 0, "target_layout": 1, "optimized_mask": 1},
+        ).limit(2000)
+        corpus = [d async for d in cursor]
+        loop = asyncio.get_running_loop()
+        report = await loop.run_in_executor(None, COGNITION.train_sync, corpus)
+        logger.info("Cognition retrain report: %s", report)
+    except Exception as exc:  # pragma: no cover
+        logger.warning("Cognition retrain failed: %s", exc)
+
+
 # ---------------------------------------------------------------------------
 # Optimization runner
 # ---------------------------------------------------------------------------
@@ -125,6 +142,17 @@ async def run_optimization(job_id: str, request: OptimizationRequest):
                 lr_yield=request.lr_yield,
                 lr_manhattan=request.lr_manhattan,
             )
+
+            # ----- AXON-COGNITION warm-start -----
+            warm_started = False
+            if COGNITION.enabled and COGNITION.last_trained_at is not None:
+                try:
+                    phi_warm = COGNITION.warm_start_phi(target, L, W)
+                    with torch.no_grad():
+                        engine.phi.copy_(phi_warm.to(engine.device))
+                    warm_started = True
+                except Exception as cexc:  # pragma: no cover
+                    logger.warning("Cognition warm-start failed: %s", cexc)
 
             start = time.time()
 
@@ -160,6 +188,26 @@ async def run_optimization(job_id: str, request: OptimizationRequest):
                     await QDRANT.upsert_job(full)
             except Exception as qexc:  # pragma: no cover
                 logger.warning("Qdrant upsert error for %s: %s", job_id, qexc)
+
+            # ----- AXON-COGNITION bookkeeping + auto-retrain -----
+            try:
+                warmstart_quality = COGNITION.estimate_warmstart_quality(
+                    target, doc_update["optimized_mask"]
+                ) if COGNITION.last_trained_at is not None else None
+                COGNITION.corpus_size = await db.jobs.count_documents({"status": "COMPLETED"})
+                await db.jobs.update_one(
+                    {"id": job_id},
+                    {"$set": {
+                        "warm_started": warm_started,
+                        "warmstart_quality": (
+                            round(warmstart_quality, 6) if warmstart_quality is not None else None
+                        ),
+                    }},
+                )
+                if COGNITION.should_retrain():
+                    asyncio.create_task(_cognition_retrain_async())
+            except Exception as cexc:  # pragma: no cover
+                logger.warning("Cognition bookkeeping failed: %s", cexc)
 
             await push_telemetry(
                 job_id,
@@ -205,6 +253,12 @@ async def system_info():
             "status": qh.get("status"),
             "collection": qh.get("collection"),
             "point_count": qh.get("point_count", 0),
+        },
+        "cognition": {
+            "enabled": COGNITION.enabled,
+            "trained": COGNITION.last_trained_at is not None,
+            "corpus_size": COGNITION.corpus_size,
+            "trained_corpus_size": COGNITION.trained_corpus_size,
         },
     }
 
@@ -377,6 +431,68 @@ async def oracle_reset():
 
 
 # ---------------------------------------------------------------------------
+# AXON-COGNITION — continual learning prior
+# ---------------------------------------------------------------------------
+@api.get("/cognition/state")
+async def cognition_state():
+    COGNITION.corpus_size = await db.jobs.count_documents({"status": "COMPLETED"})
+    s = COGNITION.state()
+    # Add learning-curve data: avg warmstart_quality grouped by trained_corpus_size
+    cursor = db.jobs.find(
+        {"status": "COMPLETED", "warmstart_quality": {"$ne": None}},
+        {"_id": 0, "warmstart_quality": 1, "completed_at": 1},
+    ).sort("completed_at", 1).limit(500)
+    samples = [
+        {"completed_at": d["completed_at"], "q": d["warmstart_quality"]}
+        async for d in cursor
+    ]
+    s["warmstart_samples"] = samples
+    return s
+
+
+@api.post("/cognition/retrain")
+async def cognition_retrain(background_tasks: BackgroundTasks):
+    if COGNITION.training:
+        raise HTTPException(409, "Already training")
+    COGNITION.corpus_size = await db.jobs.count_documents({"status": "COMPLETED"})
+    if COGNITION.corpus_size < 3:
+        raise HTTPException(
+            400, f"Need at least 3 completed jobs (have {COGNITION.corpus_size})"
+        )
+    background_tasks.add_task(_cognition_retrain_async)
+    return {"queued": True, "corpus_size": COGNITION.corpus_size}
+
+
+class CognitionToggle(BaseModel):
+    enabled: bool
+
+
+@api.post("/cognition/toggle")
+async def cognition_toggle(req: CognitionToggle):
+    COGNITION.enabled = bool(req.enabled)
+    return {"enabled": COGNITION.enabled}
+
+
+@api.post("/cognition/reset")
+async def cognition_reset():
+    """Wipe the trained weights and history (start the learning curve from zero)."""
+    if COGNITION.training:
+        raise HTTPException(409, "Cannot reset while training")
+    from axon_cognition import TinyMaskCNN, WEIGHTS_PATH
+
+    COGNITION.model = TinyMaskCNN()
+    COGNITION.last_trained_at = None
+    COGNITION.trained_corpus_size = 0
+    COGNITION.train_history = []
+    try:
+        if WEIGHTS_PATH.exists():
+            WEIGHTS_PATH.unlink()
+    except Exception:
+        pass
+    return COGNITION.state()
+
+
+# ---------------------------------------------------------------------------
 # Empirical Benchmark / Pareto Proof
 # ---------------------------------------------------------------------------
 class BenchmarkRequest(BaseModel):
@@ -495,19 +611,54 @@ async def qdrant_search(req: SimilaritySearchRequest):
 
 @api.post("/qdrant/reindex")
 async def qdrant_reindex():
-    """Backfill Qdrant with every completed job currently in MongoDB."""
+    """Backfill Qdrant with every completed job currently in MongoDB. Batched at 100/upsert."""
     if not QDRANT.configured:
         raise HTTPException(503, "Qdrant not configured")
     cursor = db.jobs.find({"status": "COMPLETED"}, {"_id": 0})
+    batch: list = []
     n_ok = 0
     n_fail = 0
+    BATCH = 100
     async for doc in cursor:
-        pid = await QDRANT.upsert_job(doc)
-        if pid:
-            n_ok += 1
-        else:
+        try:
+            from axon_qdrant import embed_layout
+            import uuid as _uuid
+            pid = str(_uuid.uuid5(_uuid.NAMESPACE_URL, doc["id"]))
+            vec = embed_layout(doc["target_layout"])
+            payload = {
+                "job_id": doc["id"],
+                "name": doc.get("name"),
+                "grid": doc.get("params", {}).get("grid"),
+                "l2_yield_loss": doc.get("l2_yield_loss"),
+                "manhattan_penalty": doc.get("manhattan_penalty"),
+                "compute_time_sec": doc.get("compute_time_sec"),
+                "created_at": doc.get("created_at"),
+            }
+            from qdrant_client import models as qmodels
+            batch.append(qmodels.PointStruct(id=pid, vector=vec, payload=payload))
+            if len(batch) >= BATCH:
+                if QDRANT.client is None:
+                    await QDRANT.connect()
+                await QDRANT.client.upsert(
+                    collection_name=QDRANT.collection, points=batch, wait=True
+                )
+                n_ok += len(batch)
+                batch = []
+        except Exception as exc:
+            logger.warning("reindex item failed: %s", exc)
             n_fail += 1
-    return {"indexed": n_ok, "failed": n_fail}
+    if batch:
+        try:
+            if QDRANT.client is None:
+                await QDRANT.connect()
+            await QDRANT.client.upsert(
+                collection_name=QDRANT.collection, points=batch, wait=True
+            )
+            n_ok += len(batch)
+        except Exception as exc:
+            logger.warning("reindex final batch failed: %s", exc)
+            n_fail += len(batch)
+    return {"indexed": n_ok, "failed": n_fail, "batch_size": BATCH}
 
 
 # ---------------------------------------------------------------------------
@@ -669,3 +820,8 @@ async def shutdown_db_client():
 async def startup_qdrant():
     if QDRANT.configured:
         await QDRANT.connect()
+    try:
+        COGNITION.corpus_size = await db.jobs.count_documents({"status": "COMPLETED"})
+        logger.info("Cognition bootstrapped with corpus_size=%d", COGNITION.corpus_size)
+    except Exception as exc:
+        logger.warning("Cognition bootstrap failed: %s", exc)

@@ -7,6 +7,7 @@ import OraclePanel from "@/components/OraclePanel";
 import JobTable from "@/components/JobTable";
 import ProofPanel from "@/components/ProofPanel";
 import SimilarMasksPanel from "@/components/SimilarMasksPanel";
+import CognitionPanel from "@/components/CognitionPanel";
 
 const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
 const API = `${BACKEND_URL}/api`;
@@ -42,7 +43,7 @@ export default function App() {
   const [stream, setStream] = useState([]);
   const [oracle, setOracle] = useState(null);
   const [sysInfo, setSysInfo] = useState(null);
-  const [workspace, setWorkspace] = useState("workbench"); // workbench | proof
+  const [workspace, setWorkspace] = useState("workbench"); // workbench | proof | cognition
   const wsRef = useRef(null);
   const streamRef = useRef(null);
 
@@ -249,6 +250,13 @@ export default function App() {
         >
           ∑ PROOF
         </div>
+        <div
+          className={`ax-tab ${workspace === "cognition" ? "active" : ""}`}
+          onClick={() => setWorkspace("cognition")}
+          data-testid="tab-cognition"
+        >
+          ◉ COGNITION
+        </div>
         <div className="ax-divider" />
         <div className="ax-menu-item">File</div>
         <div className="ax-menu-item">Edit</div>
@@ -287,6 +295,19 @@ export default function App() {
             </span>{" "}
             <span style={{ color: "var(--ax-cyan)" }}>
               {sysInfo?.qdrant?.point_count ?? 0}v
+            </span>
+          </span>
+          <span data-testid="cognition-indicator">
+            COGN{" "}
+            <span
+              style={{
+                color: sysInfo?.cognition?.trained ? "var(--ax-green)" : "var(--ax-text-mute)",
+              }}
+            >
+              {sysInfo?.cognition?.trained ? "ON" : "OFF"}
+            </span>{" "}
+            <span style={{ color: "var(--ax-cyan)" }}>
+              {sysInfo?.cognition?.trained_corpus_size ?? 0}/{sysInfo?.cognition?.corpus_size ?? 0}
             </span>
           </span>
           <a
@@ -363,6 +384,8 @@ export default function App() {
       {/* MAIN WORKSPACE */}
       {workspace === "proof" ? (
         <ProofPanel log={log} />
+      ) : workspace === "cognition" ? (
+        <CognitionPanel log={log} />
       ) : (
       <div className="flex flex-1 min-h-0">
         {/* LEFT — LAYERS / TARGET */}

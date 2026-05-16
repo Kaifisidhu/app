@@ -88,16 +88,19 @@ export default function SimilarMasksPanel({ targetLayout, onWarmStart }) {
           </div>
         )}
 
-        {matches.map((m, i) => (
+        {matches.map((m, i) => {
+          const noMatch = m.score < 0.2;
+          return (
           <div
             key={m.vector_id}
             className="px-2 py-2 rounded mono text-[11px]"
             style={{
               background: "#0a0f15",
-              border: "1px solid var(--ax-border)",
+              border: `1px solid ${noMatch ? "rgba(140,160,180,0.25)" : "var(--ax-border)"}`,
               display: "flex",
               flexDirection: "column",
               gap: 4,
+              opacity: noMatch ? 0.6 : 1,
             }}
             data-testid={`match-${i}`}
           >
@@ -105,8 +108,14 @@ export default function SimilarMasksPanel({ targetLayout, onWarmStart }) {
               <span style={{ color: "var(--ax-cyan)" }}>
                 {(m.job_id || m.vector_id).replace("job_axon_", "…")}
               </span>
-              <span style={{ color: "var(--ax-amber)" }}>
-                sim {(m.score * 100).toFixed(1)}%
+              <span
+                style={{
+                  color: noMatch ? "var(--ax-text-mute)" : "var(--ax-amber)",
+                  letterSpacing: "0.08em",
+                }}
+                data-testid={`match-${i}-score`}
+              >
+                {noMatch ? "NO MATCH" : `sim ${(m.score * 100).toFixed(1)}%`}
               </span>
             </div>
             <div className="flex justify-between" style={{ color: "var(--ax-text-mute)" }}>
@@ -128,7 +137,7 @@ export default function SimilarMasksPanel({ targetLayout, onWarmStart }) {
               {m.grid ? `${m.grid[0]}×${m.grid[1]}` : "—"} ·{" "}
               {m.created_at ? new Date(m.created_at).toLocaleString() : "—"}
             </div>
-            {onWarmStart && (
+            {onWarmStart && !noMatch && (
               <button
                 className="ax-tool"
                 style={{ height: 22, padding: "0 8px", alignSelf: "flex-start" }}
@@ -139,7 +148,8 @@ export default function SimilarMasksPanel({ targetLayout, onWarmStart }) {
               </button>
             )}
           </div>
-        ))}
+          );
+        })}
       </div>
     </div>
   );

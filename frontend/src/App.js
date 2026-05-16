@@ -419,13 +419,22 @@ export default function App() {
                 msg: `Warm-start hint: ${m.job_id} sim=${(m.score * 100).toFixed(1)}% · L2=${m.l2_yield_loss}. Loading its target as new base…`,
               });
               if (m.job_id) {
-                axios.get(`${API}/jobs/${m.job_id}`).then((r) => {
-                  if (r.data.target_layout) {
-                    const tl = r.data.target_layout;
-                    setParams((p) => ({ ...p, rows: tl.length, cols: tl[0].length }));
-                    setTimeout(() => setTarget(tl), 0);
-                  }
-                });
+                axios
+                  .get(`${API}/jobs/${m.job_id}`)
+                  .then((r) => {
+                    if (r.data.target_layout) {
+                      const tl = r.data.target_layout;
+                      setParams((p) => ({ ...p, rows: tl.length, cols: tl[0].length }));
+                      setTimeout(() => setTarget(tl), 0);
+                    }
+                  })
+                  .catch((e) => {
+                    log({
+                      k: ts(),
+                      t: "err",
+                      msg: `Warm-start unavailable — source job missing (${e.response?.status || e.message})`,
+                    });
+                  });
               }
             }}
           />

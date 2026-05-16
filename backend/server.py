@@ -339,6 +339,14 @@ async def clear_jobs():
         await push_telemetry(jid, {"type": "aborted", "job_id": jid})
         await push_telemetry(jid, {"type": "end"})
 
+    # Drop the entire Qdrant collection (fastest and atomic) then recreate
+    if QDRANT.configured and QDRANT.client is not None:
+        try:
+            await QDRANT.client.delete_collection(QDRANT.collection)
+            await QDRANT._ensure_collection()
+        except Exception as exc:
+            logger.warning("Qdrant bulk-clear failed: %s", exc)
+
     res = await db.jobs.delete_many({})
     TELEMETRY_QUEUES.clear()
     return {"deleted": res.deleted_count}

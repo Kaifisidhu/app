@@ -1,0 +1,22 @@
+{
+  "summary": "Iteration 4 regression + fix verification. Both HIGH bugs from iteration_3 are RESOLVED. Backend: full 38/38 pytest regression suite passes (0 failures, 13.95s). Bulk purge fix verified live: submitted 6x8 job -> point_count=1 -> DELETE /api/jobs -> point_count=0 (was stuck at 8 in iter3). Frontend: warm-start fix verified end-to-end — created orphan vector (Mongo job deleted, Qdrant vector kept), clicked qdrant-search-btn (1 match shown), clicked warmstart-0 -> NO 'Uncaught runtime errors' overlay, telemetry stream shows red 'ERR Warm-start unavailable — source job missing (404)' entry exactly as designed. Happy-path also re-verified: 6x8 job -> recall -> warmstart-0 -> param-rows=6, param-cols=8, no overlay, telemetry shows STATUS 'Warm-start hint...'. Post-purge UI: panel shows '0 vectors', no match-{i} elements, no-results hint 'Click recall after submitting at least one job…' visible. Final cleanup completed: DELETE /api/jobs leaves Qdrant point_count=0.",
+  "backend_issues": {"critical": [], "minor": []},
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": ["/app/backend/tests/test_axon_lit.py", "/app/test_reports/pytest/pytest_results.xml"],
+  "action_items": [],
+  "critical_code_review_comments": [
+    "clear_jobs() now correctly drops+recreates the Qdrant collection (atomic) — preferred over per-id iteration; will scale to any number of points.",
+    "Minor: bulk delete returns {deleted: res.deleted_count} based on Mongo only. When Mongo is empty but Qdrant has orphan vectors (current rare state after manual DB surgery), the response says deleted=0 even though Qdrant was cleared. Consider returning {mongo_deleted, qdrant_cleared} for observability.",
+    "App.js warmstart .catch() correctly logs to telemetry with t:'err' (red rendering). Consider also clearing the loading/pending state if any future async UI is added.",
+    "SimilarMasksPanel still renders 'sim 0.0%' for near-orthogonal matches — non-blocking but UX could clamp/label as 'NO MATCH' below threshold (carried from iter3 review).",
+    "/api/qdrant/reindex is still synchronous over all jobs — not on critical path but flagged for future investor demo with >10k jobs."
+  ],
+  "updated_files": ["/app/test_reports/iteration_4.json", "/app/test_reports/pytest/pytest_results.xml"],
+  "success_rate": {"backend": "100% (38/38)", "frontend": "100% — all 5 acceptance bullets green"},
+  "test_credentials": "N/A — no auth in this app",
+  "seed_data_creation": "Seeded a transient 6x8 job (job_axon_f742120c4d38) for warm-start scenario; manually deleted its Mongo document to leave an orphan Qdrant vector for the .catch() verification. All test data purged at end: Mongo jobs=0, Qdrant point_count=0.",
+  "retest_needed": false,
+  "main_agent_can_self_test": true,
+  "context_for_next_testing_agent": "All iteration_3 bugs fixed and verified. Qdrant cluster clean (point_count=0). Test suite at /app/backend/tests/test_axon_lit.py covers 38 cases incl. qdrant_health/auto-upsert/search/reindex/delete + investor packet zip. Key testids: qdrant-indicator, qdrant-search-btn, match-0..4, warmstart-0..4, similar-masks-panel, param-rows, param-cols, investor-packet-btn. Telemetry stream renders STATUS in white/green and ERR (t:'err') in red. Note: in CRA dev mode the webpack overlay would appear as iframe#webpack-dev-server-client-overlay — verified absent after orphan warm-start click.",
+  "rca of the issue": "Both root causes from iter3 confirmed fixed. Bug #1 fix (server.py:343-348): clear_jobs() now calls QDRANT.client.delete_collection() + QDRANT._ensure_collection() inside a try/except before db.jobs.delete_many — atomic and scales O(1) vs O(n) per-id deletes. Bug #2 fix (App.js:431-437): axios chain on warmstart now ends with .catch((e) => log({k:ts(), t:'err', msg: `Warm-start unavailable — source job missing (${e.response?.status || e.message})`})), so 404 rejections are swallowed and surfaced as a telemetry log line instead of bubbling to React's error boundary."
+}

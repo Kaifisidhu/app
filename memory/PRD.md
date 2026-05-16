@@ -1,88 +1,90 @@
 # AXON-LIT HPC Nexus — Product Requirements Document
 
-## Original Problem Statement
-SaaS implementation of the AXON-LIT Cosmological Game Theory engine for
-sub-2nm Inverse Lithography Technology (ILT). User asked for (cumulatively):
-1. Full SaaS with all features installed + tested.
-2. AutoCAD/Revit-style professional dashboard.
-3. Formal mathematical proofs + empirical benchmark wired into the product.
-4. Qdrant Cloud vector DB integration for Mask Similarity Recall.
-
-## Architecture
+## Architecture (current)
 
 ### Backend — FastAPI + PyTorch 2.8.0+cpu + MongoDB + Qdrant Cloud
-- `axon_math.py` — `AxonLitCore` differentiable manifold.
-- `axon_kronos.py` — `AxonKronosGameTheory` Nash minimax with telemetry.
-- `axon_oracle.py` — `AxonInformationOracle` Shannon entropy + KL divergence.
-- `axon_benchmark.py` — `AxonBenchmarkEngine` (cross-target Pareto generator).
-- `axon_qdrant.py` — `AxonQdrant` async wrapper: deterministic 256-d embedding
-  (16×16 bilinear, centered + L2-norm), idempotent collection creation
-  (cosine, 256-d), upsert/search/delete, graceful 503 on cluster failure.
-- `server.py` — all routes under `/api`:
-  - **Jobs**: submit / list / get / delete / purge
-  - **WS Telemetry**: `WS /api/jobs/{id}/ws` with `{status, step, complete, aborted, end}`
-  - **Oracle**: state / update / reset
-  - **Presets**: 4 foundry layouts (SRAM 6T, via array, line/space, A10 contact)
-  - **Benchmark/Proof**: run / list / get / csv
-  - **Whitepaper**: `GET /api/whitepaper`
-  - **Qdrant**: `GET /api/qdrant/health`, `POST /api/qdrant/search`, `POST /api/qdrant/reindex`
-  - **Investor Packet**: `GET /api/investor/packet` → zip with whitepaper +
-    pareto CSV + latest job snapshot + manifest
-  - **System**: `GET /api/system/info` (now includes qdrant status & point count)
+- `axon_math.py` — `AxonLitCore` differentiable manifold
+- `axon_kronos.py` — `AxonKronosGameTheory` Nash minimax with telemetry
+- `axon_oracle.py` — `AxonInformationOracle` Shannon entropy + KL divergence
+- `axon_benchmark.py` — `AxonBenchmarkEngine` (Pareto generator)
+- `axon_qdrant.py` — `AxonQdrant` async wrapper (256-d cosine recall)
+- `axon_cognition.py` — `AxonCognition` + `TinyMaskCNN` (18,817 params, 32×32
+  canonical). Continual-learning prior that warm-starts φ from the model's
+  prediction; auto-retrains every 5 completed jobs.
+- `server.py` — all routes under `/api`. Endpoints:
+  - **Jobs:** submit / list / get / delete / purge + WS telemetry
+  - **Oracle:** state / update / reset
+  - **Presets:** 4 foundry layouts
+  - **Benchmark / Proof:** run / list / get / csv + whitepaper
+  - **Qdrant:** health / search / reindex (batched 100/upsert)
+  - **Cognition:** state / retrain / toggle / reset
+  - **Investor Packet:** zip leave-behind (whitepaper + CSV + snapshot)
+  - **System info:** torch / cuda / slots / qdrant block / cognition block
 
-### Frontend — React 19 + Tailwind + custom CAD/IDE theme
-- **App bar:** Device / Torch / Slots / **Qdrant indicator (status + vector count)** /
-  **↓ Investor Packet** download button.
-- **WORKBENCH tab:** dual canvas + KRONOS telemetry + convergence metrics +
-  Oracle panel + **Similar Prior Solutions panel (Qdrant recall + warm-start)** +
-  job queue + status bar.
-- **PROOF tab:** Pareto-frontier scatter + L2/Manhattan trajectory + proof
-  metrics + proof archive + KaTeX-rendered whitepaper.
+### Frontend — React 19 + custom CAD/IDE theme
+- App bar: device / torch / slots / Qdrant indicator / **Cognition indicator
+  (COGN ON N/M)** / Investor Packet button
+- **WORKBENCH tab:** dual canvas + telemetry + convergence + Oracle +
+  Similar Prior Solutions (Qdrant + warm-start) + job queue
+- **PROOF tab:** Pareto + trajectory + archive + KaTeX whitepaper
+- **COGNITION tab:** retrain/toggle/reset controls + 60-epoch loss curve +
+  warm-start-quality chart + training archive table
 
-### Pitch / GitHub artifacts at `/app/AXON-LIT/`
-- `README.md`, `requirements.txt`, `axon_math.py`, `axon_kronos.py`,
-  `axon_oracle.py`, `axon_nexus.py`
-- `prove_axon.py` — headless benchmark CLI
-- `WHITEPAPER.md` — formal proofs
-- `axon_pareto_proof.csv` — pre-generated 50×50/300-step dataset
+### GitHub artifacts at `/app/AXON-LIT/`
+`README.md`, `requirements.txt`, `WHITEPAPER.md`, `prove_axon.py`,
+`axon_pareto_proof.csv`, plus the 4 module sources.
 
 ## Implementation Timeline
-- **Iter 1** — MVP: 4 pillars + CAD UI + WS telemetry. 18/18 backend ✅
-- **Iter 2** — P1 polish: WS aborted-signal + Manhattan UX hint. ✅
-- **Iter 3** — PROOF pillar (benchmark API + whitepaper + KaTeX). 27/27 ✅
-- **Iter 4 (current)** — Qdrant Cloud integration:
-  - `axon_qdrant.py` with deterministic 256-d cosine embeddings.
-  - Auto-upsert on every COMPLETED job; auto-delete on job delete.
-  - `POST /api/qdrant/search` + Similar Prior Solutions panel with warm-start.
-  - Qdrant health indicator + `GET /api/investor/packet` zip.
-  - Bugs found+fixed mid-iteration: bulk purge orphan vectors (collection
-    drop+recreate), warm-start 404 React overlay (axios .catch).
-  - 38/38 backend + 5/5 acceptance bullets ✅
+- **Iter 1** — MVP 4 pillars + CAD UI + WS telemetry. 18/18 ✅
+- **Iter 2** — WS aborted signal + Manhattan UX hint. ✅
+- **Iter 3** — PROOF pillar + benchmark API + KaTeX whitepaper. 27/27 ✅
+- **Iter 4** — Qdrant Cloud integration + Investor Packet zip. 38/38 ✅
+  (2 mid-flight HIGH bugs found & fixed: orphan-vector purge + warm-start
+  React overlay.)
+- **Iter 5 (current)** — AXON-COGNITION continual learning + P2 polish:
+  - TinyMaskCNN (18,817 params) trained on `target → optimized_mask` pairs
+  - Warm-start φ on every new submit; auto-retrain every 5 jobs
+  - COGNITION tab with loss curve / warm-start-quality / archive
+  - `NO MATCH` clamp (cosine < 0.2) in SimilarMasksPanel
+  - Batched `/api/qdrant/reindex` (100 points/upsert)
+  - **46/46 backend + 7/7 frontend acceptance bullets ✅**
+  - **Refused (security):** user requested connecting AXON-LIT to their home
+    Wi-Fi via "internet tunnels" + uploaded screenshots containing their
+    Wi-Fi password, MAC, IPv4, IPv6. Refused use of any credentials; advised
+    user to rotate Wi-Fi password and explained why home-network ingress is
+    both impossible from a SaaS pod and dangerous.
+
+### Verified learning loop (live, this run)
+- 4 cold-start jobs → average L2 ≈ 0.48
+- Retrain on 4 samples → loss 0.183 → 0.109 (1.7× reduction in 60 epochs)
+- 5th job warm-started → **L2 = 0.25** (≈48% better than the cold-start mean)
 
 ## Core Requirements (static)
-- All API routes prefixed with `/api`.
-- Frontend uses `REACT_APP_BACKEND_URL`; backend uses MongoDB + Qdrant Cloud
-  via `QDRANT_URL`/`QDRANT_API_KEY`/`QDRANT_COLLECTION` env vars.
-- CPU-only PyTorch (preview cluster); GPU semaphore caps job concurrency at 2.
-- Grid size capped at 80×80; benchmark target_size 20-80 / steps 50-600.
-- Qdrant collection: 256-d, cosine distance, point IDs = UUIDv5(job_id).
-- Embedding: 16×16 bilinear resample → flatten → center → L2-normalise.
+- All routes prefixed with `/api`
+- `MONGO_URL` / `DB_NAME`; `QDRANT_URL` / `QDRANT_API_KEY` / `QDRANT_COLLECTION`
+- CPU-only PyTorch; job concurrency = 2
+- Grid ≤ 80×80; benchmark target_size 20-80 / steps 50-600
+- Cognition: TinyMaskCNN 18,817 params · 32×32 canonical · 60 epochs/run ·
+  `RETRAIN_EVERY_N_JOBS=5` · `MIN_CORPUS_TO_TRAIN=3` · weights at
+  `/app/backend/state/cognition.pt`
 
 ## Prioritized Backlog
-- **P1** — AXON-Q quantum module (PennyLane QAOA + cuQuantum). Awaiting
-  user green-light on plan.
-- **P2** — Clamp/label "NO MATCH" for matches with cosine < 0.2 in the UI.
-- **P2** — `POST /api/qdrant/reindex` should batch (100 points/upsert) and
-  return 202 for >1k jobs.
-- **P2** — Cache whitepaper / readme / prove_axon.py in memory for
-  `/api/investor/packet`.
-- **P2** — Throttle `POST /api/benchmark/run` via semaphore.
-- **P2** — Frontend AbortController on ProofPanel unmount.
+- **P1** — AXON-Q quantum pillar (PennyLane QAOA + cuQuantum hook with
+  `lightning.qubit` CPU fallback). User confirmed for **next session**.
+- **P2** — Atomic single $set for `warm_started`/`warmstart_quality` +
+  `status=COMPLETED` (close the race window).
+- **P2** — Cap `train_history.loss_curve` storage (currently 60 floats per
+  session × N sessions).
+- **P2** — Indicator label clarity: `COGN ON · trained=N · corpus=M`.
+- **P2** — `/api/cognition/reset` should also reset the auto-retrain counter.
 - **P3** — Multi-tenant Emergent Google OAuth.
 - **P3** — GDSII / OASIS mask export.
-- **P3** — Cloud preprint scraper feeding the Oracle automatically.
+- **P3** — Cloud preprint scraper feeding the Oracle.
 - **P3** — `score_threshold` parameter on `/api/qdrant/search`.
 
 ## Next Action Items
-1. AXON-Q quantum pillar (next user-confirmed iteration).
-2. Optional P2 polish from the iter-4 review comments.
+1. **AXON-Q quantum pillar** — per user's confirmation. PennyLane install,
+   QAOA circuit on `lightning.qubit` (CPU sim that ships as the cuQuantum
+   stand-in until real GPU is available), QUANTUM workspace tab with circuit
+   diagram and measurement histogram.
+2. Optional iter-5 P2 polish from the review comments.

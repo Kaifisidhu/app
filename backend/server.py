@@ -297,6 +297,10 @@ async def get_job(job_id: str):
 
 @api.delete("/jobs/{job_id}")
 async def delete_job(job_id: str):
+    # Notify any attached WebSocket clients before tearing down the queue
+    await push_telemetry(job_id, {"type": "aborted", "job_id": job_id})
+    await push_telemetry(job_id, {"type": "end"})
+
     res = await db.jobs.delete_one({"id": job_id})
     TELEMETRY_QUEUES.pop(job_id, None)
     if res.deleted_count == 0:
@@ -306,6 +310,11 @@ async def delete_job(job_id: str):
 
 @api.delete("/jobs")
 async def clear_jobs():
+    # Broadcast abort to every active stream
+    for jid in list(TELEMETRY_QUEUES.keys()):
+        await push_telemetry(jid, {"type": "aborted", "job_id": jid})
+        await push_telemetry(jid, {"type": "end"})
+
     res = await db.jobs.delete_many({})
     TELEMETRY_QUEUES.clear()
     return {"deleted": res.deleted_count}
@@ -355,7 +364,10 @@ async def telemetry_socket(websocket: WebSocket, job_id: str):
                 await websocket.send_json({"type": "ping"})
                 continue
             await websocket.send_json(msg)
-            if msg.get("type") == "end":
+            if msg.get("type") in ("end", "aborted"):
+                if msg.get("type") == "aborted":
+                    # forward terminal end after abort then exit
+                    continue
                 break
     except WebSocketDisconnect:
         return

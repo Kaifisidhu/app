@@ -142,6 +142,9 @@ export default function App() {
         });
         refreshJobs();
         loadJobDetail(jobId);
+      } else if (msg.type === "aborted") {
+        log({ k: ts(), t: "err", msg: `⨯ Job aborted: ${msg.job_id}` });
+        try { ws.close(); } catch (e) {}
       } else if (msg.type === "error") {
         log({ k: ts(), t: "err", msg: msg.error });
       }
@@ -479,6 +482,27 @@ export default function App() {
                   value={selectedJob?.manhattan_penalty?.toFixed?.(4) ?? "—"}
                   color="var(--ax-red)"
                 />
+                {selectedJob &&
+                  selectedJob.manhattan_penalty !== undefined &&
+                  selectedJob.manhattan_penalty < 0.01 && (
+                    <div
+                      className="mono text-[10px] px-2 py-1 rounded"
+                      data-testid="manhattan-hint"
+                      style={{
+                        color: "var(--ax-amber-2)",
+                        background: "rgba(255,176,32,0.06)",
+                        border: "1px solid rgba(255,176,32,0.25)",
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      <strong style={{ color: "var(--ax-amber)" }}>ⓘ EXPECTED:</strong> Manhattan
+                      penalty ramps via τ=(t/T)². At {selectedJob?.params?.time_steps ?? "—"} steps
+                      the early-stage value is intentionally near-zero — Player 2 only begins
+                      enforcing rectilinear geometry late in the schedule. Increase{" "}
+                      <span style={{ color: "var(--ax-cyan)" }}>TIME STEPS</span> for stronger VSB
+                      printability.
+                    </div>
+                  )}
                 <MetricRow
                   label="COMPUTE TIME"
                   value={selectedJob?.compute_time_sec ? `${selectedJob.compute_time_sec}s` : "—"}

@@ -1,0 +1,4 @@
+/* App-level overrides handled in index.css */
+.App {
+    text-align: left;
+}

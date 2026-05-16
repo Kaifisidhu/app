@@ -1,0 +1,385 @@
+"""AXON-LIT HPC Nexus - FastAPI server.
+
+All routes are mounted under /api so the Kubernetes ingress
+correctly routes them to the backend container.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import numpy as np
+import torch
+from dotenv import load_dotenv
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    FastAPI,
+    HTTPException,
+    WebSocket,
+    WebSocketDisconnect,
+)
+from motor.motor_asyncio import AsyncIOMotorClient
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.middleware.cors import CORSMiddleware
+
+from axon_kronos import AxonKronosGameTheory
+from axon_math import AxonLitCore
+from axon_oracle import AxonInformationOracle
+
+# ---------------------------------------------------------------------------
+# Setup
+# ---------------------------------------------------------------------------
+ROOT_DIR = Path(__file__).parent
+load_dotenv(ROOT_DIR / ".env")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+)
+logger = logging.getLogger("axon_nexus")
+
+mongo_url = os.environ["MONGO_URL"]
+mongo_client = AsyncIOMotorClient(mongo_url)
+db = mongo_client[os.environ["DB_NAME"]]
+
+app = FastAPI(title="AXON-LIT HPC Nexus", version="3.0.0")
+api = APIRouter(prefix="/api")
+
+# In-memory transport for WebSocket telemetry per job
+TELEMETRY_QUEUES: Dict[str, "asyncio.Queue[dict]"] = {}
+GPU_SEMAPHORE = asyncio.Semaphore(2)
+ORACLE = AxonInformationOracle()
+
+
+# ---------------------------------------------------------------------------
+# Schemas
+# ---------------------------------------------------------------------------
+class OptimizationRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    target_layout: List[List[float]] = Field(
+        ..., description="2D target wafer pattern (rows x cols, values in [0,1])."
+    )
+    wavelength_nm: float = 13.5
+    dose_mj: float = 30.0
+    time_steps: int = Field(default=200, ge=10, le=1000)
+    lr_yield: float = Field(default=0.05, gt=0, le=1.0)
+    lr_manhattan: float = Field(default=0.01, gt=0, le=1.0)
+    name: Optional[str] = None
+
+
+class OracleUpdate(BaseModel):
+    distribution: List[float]
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+def tensor_to_grid(t: torch.Tensor) -> List[List[float]]:
+    arr = t.squeeze().detach().cpu().numpy()
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    return [[float(v) for v in row] for row in arr]
+
+
+async def push_telemetry(job_id: str, payload: dict):
+    q = TELEMETRY_QUEUES.get(job_id)
+    if q is not None:
+        await q.put(payload)
+
+
+# ---------------------------------------------------------------------------
+# Optimization runner
+# ---------------------------------------------------------------------------
+async def run_optimization(job_id: str, request: OptimizationRequest):
+    loop = asyncio.get_running_loop()
+    async with GPU_SEMAPHORE:
+        await db.jobs.update_one(
+            {"id": job_id},
+            {"$set": {"status": "PROCESSING", "started_at": datetime.now(timezone.utc).isoformat()}},
+        )
+        await push_telemetry(job_id, {"type": "status", "status": "PROCESSING"})
+
+        try:
+            target = request.target_layout
+            L, W = len(target), len(target[0])
+            engine = AxonLitCore(
+                grid_size=(L, W),
+                wavelength=request.wavelength_nm,
+                dose=request.dose_mj,
+            )
+            kronos = AxonKronosGameTheory(
+                target,
+                engine,
+                kronos_time_steps=request.time_steps,
+                lr_yield=request.lr_yield,
+                lr_manhattan=request.lr_manhattan,
+            )
+
+            start = time.time()
+
+            def on_step(step: int, snap: dict):
+                # Schedule telemetry from the worker thread back into the event loop
+                asyncio.run_coroutine_threadsafe(
+                    push_telemetry(job_id, {"type": "step", **snap}), loop
+                )
+
+            result = await loop.run_in_executor(
+                None, lambda: kronos.execute_nash_equilibrium(on_step=on_step, report_every=5)
+            )
+
+            elapsed = round(time.time() - start, 3)
+
+            doc_update = {
+                "status": "COMPLETED",
+                "compute_time_sec": elapsed,
+                "l2_yield_loss": round(result["l2_yield_loss"], 6),
+                "manhattan_penalty": round(result["manhattan_penalty"], 6),
+                "optimized_mask": tensor_to_grid(result["mask"]),
+                "printed_wafer": tensor_to_grid(result["wafer"]),
+                "penalty_map": tensor_to_grid(result["penalty_map"]),
+                "history": result["history"],
+                "completed_at": datetime.now(timezone.utc).isoformat(),
+            }
+            await db.jobs.update_one({"id": job_id}, {"$set": doc_update})
+            await push_telemetry(
+                job_id,
+                {
+                    "type": "complete",
+                    "compute_time_sec": elapsed,
+                    "l2_yield_loss": doc_update["l2_yield_loss"],
+                    "manhattan_penalty": doc_update["manhattan_penalty"],
+                },
+            )
+            logger.info("Job %s complete in %.3fs", job_id, elapsed)
+
+        except Exception as exc:  # pragma: no cover
+            logger.exception("Job %s failed", job_id)
+            await db.jobs.update_one(
+                {"id": job_id},
+                {"$set": {"status": "FAILED", "error": str(exc)}},
+            )
+            await push_telemetry(job_id, {"type": "error", "error": str(exc)})
+        finally:
+            await push_telemetry(job_id, {"type": "end"})
+
+
+# ---------------------------------------------------------------------------
+# Routes
+# ---------------------------------------------------------------------------
+@api.get("/")
+async def root():
+    return {"service": "AXON-LIT HPC Nexus", "version": "3.0.0"}
+
+
+@api.get("/system/info")
+async def system_info():
+    return {
+        "torch_version": torch.__version__,
+        "cuda_available": torch.cuda.is_available(),
+        "device": "cuda" if torch.cuda.is_available() else "cpu",
+        "active_jobs": GPU_SEMAPHORE._value,  # remaining slots
+        "max_concurrency": 2,
+        "active_websockets": len(TELEMETRY_QUEUES),
+    }
+
+
+@api.get("/presets")
+async def presets():
+    """Reference target layouts used by foundries for benchmarking."""
+
+    def to_grid(arr):
+        return [[float(v) for v in row] for row in arr]
+
+    sram_cell = np.zeros((20, 30))
+    sram_cell[4:8, 4:14] = 1
+    sram_cell[12:16, 4:14] = 1
+    sram_cell[4:16, 18:22] = 1
+    sram_cell[4:16, 24:28] = 1
+
+    via_array = np.zeros((20, 20))
+    for r in range(2, 20, 4):
+        for c in range(2, 20, 4):
+            via_array[r : r + 2, c : c + 2] = 1
+
+    line_space = np.zeros((20, 30))
+    for c in range(0, 30, 4):
+        line_space[2:18, c : c + 2] = 1
+
+    contact_grid = np.zeros((16, 24))
+    contact_grid[3:5, 3:5] = 1
+    contact_grid[3:5, 11:13] = 1
+    contact_grid[3:5, 19:21] = 1
+    contact_grid[11:13, 3:5] = 1
+    contact_grid[11:13, 11:13] = 1
+    contact_grid[11:13, 19:21] = 1
+
+    return {
+        "presets": [
+            {"id": "sram_6t", "label": "SRAM 6T Cell (A14)", "layout": to_grid(sram_cell)},
+            {"id": "via_array", "label": "Dense Via Array", "layout": to_grid(via_array)},
+            {"id": "line_space", "label": "Line/Space Grating", "layout": to_grid(line_space)},
+            {"id": "contact_grid", "label": "Contact Grid (A10)", "layout": to_grid(contact_grid)},
+        ]
+    }
+
+
+@api.post("/jobs/submit")
+async def submit_job(request: OptimizationRequest, background_tasks: BackgroundTasks):
+    if not request.target_layout or not request.target_layout[0]:
+        raise HTTPException(400, "target_layout must be a non-empty 2D matrix")
+
+    L = len(request.target_layout)
+    W = len(request.target_layout[0])
+    if any(len(row) != W for row in request.target_layout):
+        raise HTTPException(400, "target_layout rows have inconsistent lengths")
+    if L * W > 80 * 80:
+        raise HTTPException(400, "Grid too large for preview cluster (max 6400 cells)")
+
+    job_id = f"job_axon_{uuid.uuid4().hex[:12]}"
+    doc = {
+        "id": job_id,
+        "name": request.name or job_id,
+        "status": "QUEUED",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "params": {
+            "wavelength_nm": request.wavelength_nm,
+            "dose_mj": request.dose_mj,
+            "time_steps": request.time_steps,
+            "lr_yield": request.lr_yield,
+            "lr_manhattan": request.lr_manhattan,
+            "grid": [L, W],
+        },
+        "target_layout": request.target_layout,
+    }
+    await db.jobs.insert_one(doc.copy())
+    TELEMETRY_QUEUES[job_id] = asyncio.Queue(maxsize=1024)
+
+    background_tasks.add_task(run_optimization, job_id, request)
+    logger.info("Job %s queued (%dx%d, %d steps)", job_id, L, W, request.time_steps)
+
+    return {"job_id": job_id, "status": "QUEUED", "grid": [L, W]}
+
+
+@api.get("/jobs")
+async def list_jobs(limit: int = 50):
+    cursor = (
+        db.jobs.find(
+            {},
+            {
+                "_id": 0,
+                "optimized_mask": 0,
+                "printed_wafer": 0,
+                "penalty_map": 0,
+                "target_layout": 0,
+                "history": 0,
+            },
+        )
+        .sort("created_at", -1)
+        .limit(limit)
+    )
+    return {"jobs": await cursor.to_list(length=limit)}
+
+
+@api.get("/jobs/{job_id}")
+async def get_job(job_id: str):
+    doc = await db.jobs.find_one({"id": job_id}, {"_id": 0})
+    if not doc:
+        raise HTTPException(404, "Job not found")
+    return doc
+
+
+@api.delete("/jobs/{job_id}")
+async def delete_job(job_id: str):
+    res = await db.jobs.delete_one({"id": job_id})
+    TELEMETRY_QUEUES.pop(job_id, None)
+    if res.deleted_count == 0:
+        raise HTTPException(404, "Job not found")
+    return {"deleted": job_id}
+
+
+@api.delete("/jobs")
+async def clear_jobs():
+    res = await db.jobs.delete_many({})
+    TELEMETRY_QUEUES.clear()
+    return {"deleted": res.deleted_count}
+
+
+# ---------------------------------------------------------------------------
+# Oracle endpoints
+# ---------------------------------------------------------------------------
+@api.get("/oracle/state")
+async def oracle_state():
+    return ORACLE.state()
+
+
+@api.post("/oracle/update")
+async def oracle_update(payload: OracleUpdate):
+    try:
+        record = ORACLE.update_priors(payload.distribution)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"record": record, "state": ORACLE.state()}
+
+
+@api.post("/oracle/reset")
+async def oracle_reset():
+    global ORACLE
+    ORACLE = AxonInformationOracle()
+    return ORACLE.state()
+
+
+# ---------------------------------------------------------------------------
+# WebSocket telemetry
+# ---------------------------------------------------------------------------
+@app.websocket("/api/jobs/{job_id}/ws")
+async def telemetry_socket(websocket: WebSocket, job_id: str):
+    await websocket.accept()
+    q = TELEMETRY_QUEUES.get(job_id)
+    if q is None:
+        await websocket.send_json({"type": "error", "error": "unknown_job"})
+        await websocket.close()
+        return
+
+    try:
+        while True:
+            try:
+                msg = await asyncio.wait_for(q.get(), timeout=60)
+            except asyncio.TimeoutError:
+                await websocket.send_json({"type": "ping"})
+                continue
+            await websocket.send_json(msg)
+            if msg.get("type") == "end":
+                break
+    except WebSocketDisconnect:
+        return
+    finally:
+        try:
+            await websocket.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Wire up
+# ---------------------------------------------------------------------------
+app.include_router(api)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_credentials=True,
+    allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.on_event("shutdown")
+async def shutdown_db_client():
+    mongo_client.close()

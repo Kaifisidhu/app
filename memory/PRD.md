@@ -2,88 +2,87 @@
 
 ## Original Problem Statement
 SaaS implementation of the AXON-LIT Cosmological Game Theory engine for
-sub-2nm Inverse Lithography Technology (ILT). User asked for:
+sub-2nm Inverse Lithography Technology (ILT). User asked for (cumulatively):
 1. Full SaaS with all features installed + tested.
 2. AutoCAD/Revit-style professional dashboard.
-3. (Follow-up) Formal mathematical proofs + empirical benchmark
-   (`prove_axon.py`) wired into the product for VC / NVIDIA pitch.
+3. Formal mathematical proofs + empirical benchmark wired into the product.
+4. Qdrant Cloud vector DB integration for Mask Similarity Recall.
 
 ## Architecture
 
-### Backend — FastAPI + PyTorch 2.8.0+cpu + MongoDB
-- `axon_math.py` — `AxonLitCore` differentiable manifold (cosmological
-  disentanglement + Manhattan penalty + heatmap).
-- `axon_kronos.py` — `AxonKronosGameTheory.execute_nash_equilibrium`
-  two-player Adam minimax with telemetry callback.
-- `axon_oracle.py` — `AxonInformationOracle` Shannon entropy + KL divergence
-  prior updater.
-- `axon_benchmark.py` — `AxonBenchmarkEngine` (cross-target Pareto
-  generator; mirror of `prove_axon.py`).
+### Backend — FastAPI + PyTorch 2.8.0+cpu + MongoDB + Qdrant Cloud
+- `axon_math.py` — `AxonLitCore` differentiable manifold.
+- `axon_kronos.py` — `AxonKronosGameTheory` Nash minimax with telemetry.
+- `axon_oracle.py` — `AxonInformationOracle` Shannon entropy + KL divergence.
+- `axon_benchmark.py` — `AxonBenchmarkEngine` (cross-target Pareto generator).
+- `axon_qdrant.py` — `AxonQdrant` async wrapper: deterministic 256-d embedding
+  (16×16 bilinear, centered + L2-norm), idempotent collection creation
+  (cosine, 256-d), upsert/search/delete, graceful 503 on cluster failure.
 - `server.py` — all routes under `/api`:
-  - **Jobs**: `POST /api/jobs/submit`, `GET/DELETE /api/jobs`, `GET/DELETE /api/jobs/{id}`
-  - **WS Telemetry**: `WS /api/jobs/{id}/ws` with `{status, step, complete, aborted, end}` events
-  - **Oracle**: `GET/POST /api/oracle/state|update|reset`
-  - **Presets**: `GET /api/presets` (SRAM 6T, via array, line/space, A10 contact)
-  - **Benchmark/Proof**: `POST /api/benchmark/run`, `GET /api/benchmark`,
-    `GET /api/benchmark/{id}`, `GET /api/benchmark/{id}/csv`
+  - **Jobs**: submit / list / get / delete / purge
+  - **WS Telemetry**: `WS /api/jobs/{id}/ws` with `{status, step, complete, aborted, end}`
+  - **Oracle**: state / update / reset
+  - **Presets**: 4 foundry layouts (SRAM 6T, via array, line/space, A10 contact)
+  - **Benchmark/Proof**: run / list / get / csv
   - **Whitepaper**: `GET /api/whitepaper`
-  - **System**: `GET /api/system/info`
+  - **Qdrant**: `GET /api/qdrant/health`, `POST /api/qdrant/search`, `POST /api/qdrant/reindex`
+  - **Investor Packet**: `GET /api/investor/packet` → zip with whitepaper +
+    pareto CSV + latest job snapshot + manifest
+  - **System**: `GET /api/system/info` (now includes qdrant status & point count)
 
-### Frontend — React 19 + Tailwind + custom CAD/IDE theme (JetBrains Mono + IBM Plex Sans)
-- **WORKBENCH tab**: top bar + toolbar (DRAW/ERASE/CLEAR/INVERT + 4 presets + zoom),
-  layers, dual canvas (target editor ↔ result viewer with MASK/WAFER/PENALTY toggle),
-  KRONOS telemetry stream, live SVG convergence trajectory, convergence metrics with
-  Manhattan UX hint, MongoDB-backed job queue, Oracle KL panel, status bar.
-- **PROOF tab** (new): empirical proof controls (target_size, time_steps,
-  EXECUTE + download CSV), live Pareto-frontier scatter (color by τ(t)),
-  L2/Manhattan dual-line trajectory, proof metrics card (L2 reduction etc.),
-  proof archive table with per-row CSV link, KaTeX-rendered formal whitepaper
-  with all 3 proofs (Stochastic Disentanglement, Manhattan Convergence,
-  KRONOS Nash Equilibrium).
+### Frontend — React 19 + Tailwind + custom CAD/IDE theme
+- **App bar:** Device / Torch / Slots / **Qdrant indicator (status + vector count)** /
+  **↓ Investor Packet** download button.
+- **WORKBENCH tab:** dual canvas + KRONOS telemetry + convergence metrics +
+  Oracle panel + **Similar Prior Solutions panel (Qdrant recall + warm-start)** +
+  job queue + status bar.
+- **PROOF tab:** Pareto-frontier scatter + L2/Manhattan trajectory + proof
+  metrics + proof archive + KaTeX-rendered whitepaper.
 
 ### Pitch / GitHub artifacts at `/app/AXON-LIT/`
 - `README.md`, `requirements.txt`, `axon_math.py`, `axon_kronos.py`,
   `axon_oracle.py`, `axon_nexus.py`
 - `prove_axon.py` — headless benchmark CLI
-- `WHITEPAPER.md` — formal proofs (KaTeX-renderable in the live UI)
-- `axon_pareto_proof.csv` — pre-generated 50×50/300-step Pareto dataset
-  (L2 0.231846 → 0.018515 = 12× yield reduction, Manhattan plateau ≈ 21)
+- `WHITEPAPER.md` — formal proofs
+- `axon_pareto_proof.csv` — pre-generated 50×50/300-step dataset
 
 ## Implementation Timeline
-- **Iter 1 (2026-01)** — MVP: 4 pillars wired, WebSocket telemetry, MongoDB
-  jobs, CAD-style frontend, 4 presets, Oracle panel.
-  - Tests: 18/18 backend + full frontend pass.
-- **Iter 2 (2026-01)** — P1 polish:
-  - WS `{type:"aborted"}` on mid-flight job delete (no more 60s wait).
-  - Inline Manhattan UX hint when penalty < 0.01.
-- **Iter 3 (2026-01)** — PROOF pillar:
-  - `AxonBenchmarkEngine` + 5 new endpoints + WHITEPAPER serving.
-  - New PROOF workspace with Pareto/Trajectory charts, archive,
-    CSV download, KaTeX whitepaper rendering.
-  - Tests: 27/27 backend + 17/17 frontend acceptance bullets pass.
+- **Iter 1** — MVP: 4 pillars + CAD UI + WS telemetry. 18/18 backend ✅
+- **Iter 2** — P1 polish: WS aborted-signal + Manhattan UX hint. ✅
+- **Iter 3** — PROOF pillar (benchmark API + whitepaper + KaTeX). 27/27 ✅
+- **Iter 4 (current)** — Qdrant Cloud integration:
+  - `axon_qdrant.py` with deterministic 256-d cosine embeddings.
+  - Auto-upsert on every COMPLETED job; auto-delete on job delete.
+  - `POST /api/qdrant/search` + Similar Prior Solutions panel with warm-start.
+  - Qdrant health indicator + `GET /api/investor/packet` zip.
+  - Bugs found+fixed mid-iteration: bulk purge orphan vectors (collection
+    drop+recreate), warm-start 404 React overlay (axios .catch).
+  - 38/38 backend + 5/5 acceptance bullets ✅
 
 ## Core Requirements (static)
-- All API routes prefixed with `/api` (Kubernetes ingress).
-- Frontend uses `REACT_APP_BACKEND_URL`; backend uses `MONGO_URL`/`DB_NAME`.
+- All API routes prefixed with `/api`.
+- Frontend uses `REACT_APP_BACKEND_URL`; backend uses MongoDB + Qdrant Cloud
+  via `QDRANT_URL`/`QDRANT_API_KEY`/`QDRANT_COLLECTION` env vars.
 - CPU-only PyTorch (preview cluster); GPU semaphore caps job concurrency at 2.
-- Grid size capped at 80×80; benchmark capped at target_size 20-80 and steps 50-600.
+- Grid size capped at 80×80; benchmark target_size 20-80 / steps 50-600.
+- Qdrant collection: 256-d, cosine distance, point IDs = UUIDv5(job_id).
+- Embedding: 16×16 bilinear resample → flatten → center → L2-normalise.
 
 ## Prioritized Backlog
-- **P1** — AXON-Q quantum module (PennyLane/QAOA + cuQuantum hook), as a
-  standalone `POST /api/quantum/fracture` endpoint with a QUANTUM workspace
-  tab (circuit diagram + measurement histogram). Honest `lightning.qubit`
-  fallback on CPU.
-- **P1** — Throttle `POST /api/benchmark/run` with a semaphore (parity
-  with the job runner).
-- **P2** — Cache whitepaper markdown at startup.
-- **P2** — Replace `GPU_SEMAPHORE._value` with a public counter.
+- **P1** — AXON-Q quantum module (PennyLane QAOA + cuQuantum). Awaiting
+  user green-light on plan.
+- **P2** — Clamp/label "NO MATCH" for matches with cosine < 0.2 in the UI.
+- **P2** — `POST /api/qdrant/reindex` should batch (100 points/upsert) and
+  return 202 for >1k jobs.
+- **P2** — Cache whitepaper / readme / prove_axon.py in memory for
+  `/api/investor/packet`.
+- **P2** — Throttle `POST /api/benchmark/run` via semaphore.
 - **P2** — Frontend AbortController on ProofPanel unmount.
-- **P2** — `asyncio.Lock` around the ORACLE singleton.
-- **P3** — GDSII / OASIS export of optimized mask.
 - **P3** — Multi-tenant Emergent Google OAuth.
-- **P3** — Cloud preprint scraper feeding the Oracle.
-- **P3** — PDF export of the whitepaper.
+- **P3** — GDSII / OASIS mask export.
+- **P3** — Cloud preprint scraper feeding the Oracle automatically.
+- **P3** — `score_threshold` parameter on `/api/qdrant/search`.
 
 ## Next Action Items
-1. Build AXON-Q quantum pillar (next user-confirmed iteration).
-2. Optional: P1 benchmark semaphore.
+1. AXON-Q quantum pillar (next user-confirmed iteration).
+2. Optional P2 polish from the iter-4 review comments.
